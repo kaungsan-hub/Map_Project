@@ -2,222 +2,272 @@ import React, { useEffect, useState, useRef, useMemo } from 'react';
 import * as d3 from 'd3';
 import './MapComponent.css';
 
+const API_BASE = "http://localhost:5000/api";
+
 const MapComponent = () => {
   const svgRef = useRef();
-  const gRef = useRef(); 
-  
+  const gRef = useRef();
+
   const [geoData, setGeoData] = useState(null);
-  const [selectedCountryName, setSelectedCountryName] = useState("");
-  const [countryInfo, setCountryInfo] = useState(null);
-  const [isLoading, setIsLoading] = useState(false);
-  const [tool, setTool] = useState('pan'); 
-  const [shapes, setShapes] = useState([]); 
-  const [currentShape, setCurrentShape] = useState(null); 
+  const [userData, setUserData] = useState([]);
+  const [dataConfig, setDataConfig] = useState({ idKey: "geo-id", valueKey: "value" });
+  const [aggregation, setAggregation] = useState(0);
 
-  const width = 800;
-  const height = 500;
+  const [tool, setTool] = useState('pan');
+  const [shapes, setShapes] = useState([]);
+  const [currentShape, setCurrentShape] = useState(null);
+  const [capturedIds, setCapturedIds] = useState(new Set());
 
-  // 1. D3 Setup
-  const projection = useMemo(() => d3.geoMercator().scale(100).translate([width / 2, height / 2]), []);
+  const width = 960;
+  const height = 600;
+
+  // Use a flexible projection
+  const projection = useMemo(() => d3.geoMercator(), []);
   const pathGenerator = useMemo(() => d3.geoPath().projection(projection), [projection]);
 
-  const zoomBehavior = useMemo(() => {
-    return d3.zoom()
-      .scaleExtent([1, 8])
-      .on("zoom", (event) => {
-        d3.select(gRef.current).attr("transform", event.transform);
+  const zoomBehavior = useMemo(() => d3.zoom()
+    .scaleExtent([1, 20])
+    .on("zoom", (e) => d3.select(gRef.current).attr("transform", e.transform)), []);
+
+  // --- AUTO-FIT FUNCTION (Crucial for visibility) ---
+  const fitMap = (data) => {
+    if (!data || !data.features.length) return;
+    // This command automatically scales and centers the map to fit your screen
+    projection.fitSize([width, height], data);
+    // Reset any existing zoom
+    d3.select(svgRef.current).call(zoomBehavior.transform, d3.zoomIdentity);
+  };
+  const handleLocalFileUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const jsonData = JSON.parse(event.target.result);
+        const dataArray = Array.isArray(jsonData) ? jsonData : [jsonData];
+
+        // 1. Update React State
+        setUserData(dataArray);
+
+        // 2. Automatically guess mapping keys (first two keys in JSON)
+        const keys = Object.keys(dataArray[0]);
+        setDataConfig({ idKey: keys[0], valueKey: keys[1] });
+
+        // 3. Sync to Python Backend immediately
+        const formatted = dataArray.map(item => ({
+          "geo-id": item[keys[0]],
+          "value": parseFloat(item[keys[1]]) || 0
+        }));
+
+        await fetch(`${API_BASE}/upload-data`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(formatted)
+        });
+
+        alert("Local Data Synced to Python!");
+      } catch (err) {
+        alert("Invalid JSON file format");
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  useEffect(() => {
+    // Load Default Map
+    d3.json("https://raw.githubusercontent.com/holtzy/D3-graph-gallery/master/DATA/world.geojson")
+      .then(data => {
+        setGeoData(data);
+        fitMap(data); // Fit map immediately
+        // Sync with Flask
+        fetch(`${API_BASE}/upload-geojson`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
       });
   }, []);
 
-  // 2. Load Data
+  // Sync scale when container changes
   useEffect(() => {
-    d3.json("https://raw.githubusercontent.com/holtzy/D3-graph-gallery/master/DATA/world.geojson")
-      .then(data => setGeoData(data));
-  }, []);
+    if (geoData) fitMap(geoData);
+  }, [geoData]);
 
-  // 3. Tool Logic
-  useEffect(() => {
-    const svg = d3.select(svgRef.current);
-    if (tool === 'pan') {
-      svg.call(zoomBehavior);
-      svg.style("cursor", "grab");
-    } else {
-      svg.on('.zoom', null); 
-      svg.style("cursor", "crosshair");
-    }
-  }, [tool, zoomBehavior]);
-
-  // 4. API Logic
-  const fetchCountryInfo = async (isoCode) => {
-    if (!isoCode) return;
-    setIsLoading(true);
-    setCountryInfo(null);
+  const fetchWorldBankData = async (indicator = "NY.GDP.MKTP.CD") => {
     try {
-      const response = await fetch(`https://api.worldbank.org/v2/country/${isoCode}?format=json`);
-      const data = await response.json();
-      if (data && data[1] && data[1][0]) {
-        setCountryInfo(data[1][0]);
-      } else {
-        setCountryInfo({ error: "No data available." });
+      const res = await fetch(`https://api.worldbank.org/v2/country/all/indicator/${indicator}?format=json&per_page=300&date=2022`);
+      const json = await res.json();
+      if (json[1]) {
+        const formatted = json[1].map(item => ({
+          "geo-id": item.countryiso3code,
+          "value": item.value
+        }));
+        setUserData(formatted);
+        setDataConfig({ idKey: "geo-id", valueKey: "value" });
+        
+        // Sync to Flask
+        await fetch(`${API_BASE}/upload-data`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(formatted)
+        });
       }
-    } catch (error) {
-      setCountryInfo({ error: "API Error." });
-    } finally {
-      setIsLoading(false);
-    }
+    } catch (e) { console.error("Sync Error", e); }
   };
 
-  // 5. Dropdown Logic
-  const handleCountrySelect = (e) => {
-    const countryName = e.target.value;
-    setSelectedCountryName(countryName);
-    const svg = d3.select(svgRef.current);
+  const colorScale = useMemo(() => {
+    const values = userData.map(d => parseFloat(d[dataConfig.valueKey])).filter(v => !isNaN(v) && v > 0);
+    if (values.length === 0) return null;
+    return d3.scaleSequential(d3.interpolateBlues).domain([d3.min(values), d3.max(values)]);
+  }, [userData, dataConfig]);
 
-    if (countryName === "") {
-      setCountryInfo(null);
-      svg.transition().duration(750).call(zoomBehavior.transform, d3.zoomIdentity);
-      return;
+  const getFillColor = (feature) => {
+    // Check all possible ID locations in GeoJSON
+    const geoId = feature.id || feature.properties?.ISO_A3 || feature.properties?.name;
+    
+    if (capturedIds.has(geoId)) return "#f39c12"; // Shape selection highlight
+
+    const record = userData.find(d => String(d[dataConfig.idKey]).toUpperCase() === String(geoId).toUpperCase());
+    
+    if (record && colorScale) {
+      const val = parseFloat(record[dataConfig.valueKey]);
+      return !isNaN(val) ? colorScale(val) : "#cccccc";
     }
-
-    const feature = geoData.features.find(f => f.properties.name === countryName);
-    if (feature) {
-      const [[x0, y0], [x1, y1]] = pathGenerator.bounds(feature);
-      const k = Math.min(8, 0.9 / Math.max((x1 - x0) / width, (y1 - y0) / height));
-      const x = (x0 + x1) / 2;
-      const y = (y0 + y1) / 2;
-      const transform = d3.zoomIdentity.translate(width / 2, height / 2).scale(k).translate(-x, -y);
-
-      svg.transition().duration(750).call(zoomBehavior.transform, transform);
-      fetchCountryInfo(feature.id);
-    }
+    return "#e0e0e0"; // Visible Light Grey
   };
 
-  // 6. Drawing Handlers
-  const getCoords = (event) => d3.pointer(event, gRef.current);
-
+  // --- DRAWING LOGIC ---
   const handleMouseDown = (e) => {
     if (tool === 'pan') return;
-    const [x, y] = getCoords(e);
+    const [x, y] = d3.pointer(e, gRef.current);
     if (tool === 'circle') setCurrentShape({ type: 'circle', cx: x, cy: y, r: 0 });
     else if (tool === 'polygon') {
-      if (!currentShape) setCurrentShape({ type: 'polygon', points: [[x, y]] });
-      else setCurrentShape(prev => ({ ...prev, points: [...prev.points, [x, y]] }));
+      setCurrentShape(prev => prev ? { ...prev, points: [...prev.points, [x, y]] } : { type: 'polygon', points: [[x, y]] });
     }
   };
 
   const handleMouseMove = (e) => {
-    if (tool === 'pan' || !currentShape) return;
-    const [x, y] = getCoords(e);
-    if (tool === 'circle') {
-      const dx = x - currentShape.cx;
-      const dy = y - currentShape.cy;
-      const radius = Math.sqrt(dx * dx + dy * dy);
-      setCurrentShape(prev => ({ ...prev, r: radius }));
-    }
+    if (tool !== 'circle' || !currentShape) return;
+    const [x, y] = d3.pointer(e, gRef.current);
+    const r = Math.sqrt((x - currentShape.cx)**2 + (y - currentShape.cy)**2);
+    setCurrentShape({ ...currentShape, r });
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = async () => {
     if (tool === 'circle' && currentShape) {
-      setShapes(prev => [...prev, currentShape]);
+      const newShapes = [...shapes, currentShape];
+      setShapes(newShapes);
+      await performAggregation(currentShape);
       setCurrentShape(null);
     }
   };
 
-  const handleDoubleClick = () => {
-    if (tool === 'polygon' && currentShape) {
-      setShapes(prev => [...prev, currentShape]);
-      setCurrentShape(null);
-    }
-  };
+  const performAggregation = async (shape) => {
+    const centroids = {};
+    geoData.features.forEach(f => {
+      const id = f.id || f.properties?.ISO_A3 || f.properties?.name;
+      centroids[id] = pathGenerator.centroid(f);
+    });
 
-  if (!geoData) return <div>Loading Map...</div>;
+    const res = await fetch(`${API_BASE}/aggregate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...shape, centroids })
+    });
+    const result = await res.json();
+    setAggregation(result.sum);
+  };
 
   return (
-    <div className="app-container">
-      
-      {/* --- SIDEBAR (Left) --- */}
-      <div className="controls">
-        <h3>World Explorer</h3>
+    <div className="thematic-app">
+      <div className="sidebar">
+        <h2>Thematic Explorer</h2>
         
-        <label style={{fontSize: '12px', fontWeight: 'bold', color: '#666'}}>Tools</label>
-        <div className="button-group">
-          <button className={`tool-btn ${tool === 'pan' ? 'active' : ''}`} onClick={() => setTool('pan')}>
-            ✋ Pan
-          </button>
-          <button className={`tool-btn ${tool === 'circle' ? 'active' : ''}`} onClick={() => setTool('circle')}>
-            ⭕ Circle
-          </button>
-          <button className={`tool-btn ${tool === 'polygon' ? 'active' : ''}`} onClick={() => setTool('polygon')}>
-            🔷 Poly
-          </button>
-        </div>
-        
-        <button className="tool-btn" onClick={() => { setShapes([]); setCurrentShape(null); }}>
-          🗑️ Clear Drawings
-        </button>
+        <section>
+  <label>1. BACKEND DATA</label>
+  <button onClick={fetchWorldBankData} className="api-btn">Sync World Bank GDP</button>
+  
+  {/* NEW: Upload Button */}
+  <div style={{marginTop: '10px'}}>
+    <label className="upload-label">📁 Upload Local JSON</label>
+    <input 
+      type="file" 
+      accept=".json" 
+      onChange={handleLocalFileUpload} 
+      style={{fontSize: '11px', width: '100%'}} 
+    />
+  </div>
 
-        <hr style={{border: '0', borderTop: '1px solid #eee', width: '100%', margin: '10px 0'}}/>
+  <button onClick={() => fitMap(geoData)} className="tool-btn" style={{marginTop: '10px'}}>📍 Center Map</button>
+</section>
 
-        <label style={{fontSize: '12px', fontWeight: 'bold', color: '#666'}}>Navigation</label>
-        <select className="country-select" value={selectedCountryName} onChange={handleCountrySelect}>
-          <option value="">-- Global View --</option>
-          {[...geoData.features].sort((a,b) => a.properties.name.localeCompare(b.properties.name)).map((feature, i) => (
-            <option key={i} value={feature.properties.name}>{feature.properties.name}</option>
-          ))}
-        </select>
+{/* NEW: Specific Data Finder Section */}
+<section>
+  <label>🔍 Find Specific Code</label>
+  <input 
+    type="text" 
+    placeholder="Enter ISO Code (e.g. USA)" 
+    className="code-input"
+    onChange={(e) => {
+      const code = e.target.value.toUpperCase();
+      // If code exists in data, highlight it
+      setCapturedIds(new Set([code]));
+    }}
+  />
+</section>
 
-        {isLoading && <div className="loading-text">Fetching Data...</div>}
-        
-        {!isLoading && countryInfo && !countryInfo.error && (
-          <div className="info-card">
-            <h4>{countryInfo.name}</h4>
-            <div className="info-row"><span className="info-label">Capital:</span><span className="info-value">{countryInfo.capitalCity}</span></div>
-            <div className="info-row"><span className="info-label">Region:</span><span className="info-value">{countryInfo.region.value}</span></div>
-            <div className="info-row"><span className="info-label">Income:</span><span className="info-value">{countryInfo.incomeLevel.value}</span></div>
-            <div className="info-row"><span className="info-label">Coordinates:</span><span className="info-value">{parseFloat(countryInfo.latitude).toFixed(2)}, {parseFloat(countryInfo.longitude).toFixed(2)}</span></div>
-          </div>
+        {userData.length > 0 && (
+          <section className="mapping-box">
+            <label>2. Data Mapping</label>
+            <div className="row">
+              Geo ID: 
+              <select value={dataConfig.idKey} onChange={e => setDataConfig({...dataConfig, idKey: e.target.value})}>
+                {Object.keys(userData[0]).map(k => <option key={k} value={k}>{k}</option>)}
+              </select>
+            </div>
+            <div className="row">
+              Value (Number): 
+              <select value={dataConfig.valueKey} onChange={e => setDataConfig({...dataConfig, valueKey: e.target.value})}>
+                {Object.keys(userData[0]).map(k => <option key={k} value={k}>{k}</option>)}
+              </select>
+            </div>
+          </section>
         )}
+
+        <section>
+          <label>3. Spatial Tools</label>
+          <div className="btn-group">
+            <button className={tool === 'pan' ? 'active' : ''} onClick={() => setTool('pan')}>✋ Pan</button>
+            <button className={tool === 'circle' ? 'active' : ''} onClick={() => setTool('circle')}>⭕ Circle</button>
+            <button className={tool === 'polygon' ? 'active' : ''} onClick={() => setTool('polygon')}>🔷 Poly</button>
+          </div>
+          <button className="clear-btn" onClick={() => {setShapes([]); setAggregation(0);}}>🗑️ Clear Drawings</button>
+        </section>
+
+        <section className="aggregation-results">
+          <label>Python Sum Result</label>
+          <div className="result-val">
+             {aggregation > 1e9 ? `${(aggregation / 1e12).toFixed(2)} Trillion` : aggregation.toLocaleString()}
+          </div>
+        </section>
       </div>
 
-      {/* --- MAP AREA (Right) --- */}
-      <div className="map-area">
-        <svg 
-          ref={svgRef}
-          width="100%" 
-          height="100%" 
-          viewBox={`0 0 ${width} ${height}`}
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onDoubleClick={handleDoubleClick}
-        >
-          <g ref={gRef} className="map-layer">
-            {geoData.features.map((feature, i) => {
-              const isSelected = selectedCountryName === feature.properties.name;
-              return (
-                <path
-                  key={i}
-                  d={pathGenerator(feature)}
-                  fill={isSelected ? "#FF5722" : "#ececec"}
-                  stroke="#999"
-                  strokeWidth={0.5}
-                />
-              );
-            })}
-            {shapes.map((shape, i) => (
-              shape.type === 'circle' 
-                ? <circle key={i} cx={shape.cx} cy={shape.cy} r={shape.r} className="drawn-shape" />
-                : <polygon key={i} points={shape.points.map(p => p.join(",")).join(" ")} className="drawn-shape" />
+      <div className="map-container">
+        <svg ref={svgRef} viewBox={`0 0 ${width} ${height}`} 
+             onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={handleMouseUp}
+             style={{width: '100%', height: '100%'}}>
+          <g ref={gRef}>
+            {geoData?.features.map((f, i) => (
+              <path key={i} d={pathGenerator(f)} fill={getFillColor(f)} stroke="#ffffff" strokeWidth={0.5} />
             ))}
-            {currentShape && currentShape.type === 'circle' && (
-              <circle cx={currentShape.cx} cy={currentShape.cy} r={currentShape.r} className="drawn-shape" style={{ strokeStyle: 'dashed' }}/>
-            )}
-            {currentShape && currentShape.type === 'polygon' && (
-               <g>
-                 <polyline points={currentShape.points.map(p => p.join(",")).join(" ")} className="temp-shape-line"/>
-                 {currentShape.points.map((p, i) => <circle key={i} cx={p[0]} cy={p[1]} r={3} className="vertex-dot" />)}
-               </g>
-            )}
+            {shapes.map((s, i) => (
+              s.type === 'circle' 
+              ? <circle key={i} cx={s.cx} cy={s.cy} r={s.r} className="shape" />
+              : <polygon key={i} points={s.points.map(p => p.join(",")).join(" ")} className="shape" />
+            ))}
+            {currentShape?.type === 'circle' && <circle cx={currentShape.cx} cy={currentShape.cy} r={currentShape.r} className="shape-preview" />}
+            {currentShape?.type === 'polygon' && <polyline points={currentShape.points.map(p => p.join(",")).join(" ")} className="shape-preview" />}
           </g>
         </svg>
       </div>
